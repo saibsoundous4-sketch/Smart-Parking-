@@ -1,355 +1,111 @@
-import 'dart:async';
-import 'dart:convert';
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Parking - Live Monitoring</title>
+  <style>
+    * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, sans-serif; }
+    body { margin: 0; background: #f3f4f8; display: flex; justify-content: center; padding: 20px; }
+    .app { width: 100%; max-width: 420px; background: #fff; border-radius: 18px; overflow: hidden; box-shadow: 0 8px 24px rgba(0,0,0,0.08); }
+    .header { background: #3f51b5; color: #fff; text-align: center; padding: 18px; font-size: 20px; font-weight: 600; }
+    .content { padding: 18px; }
+    .status-bar { display: flex; align-items: center; justify-content: space-between; background: #f8f9fc; border: 1px solid #e5e8f0; border-radius: 12px; padding: 12px 14px; margin-bottom: 18px; }
+    .status-left { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 12px; height: 12px; border-radius: 50%; background: #2e7d32; }
+    .dot.offline { background: #c62828; }
+    .section-title { font-size: 15px; font-weight: 600; color: #333; margin: 14px 0 10px; }
+    .overview { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .card-stat { border-radius: 14px; padding: 16px; text-align: center; }
+    .free-card { background: #e8f5e9; color: #2e7d32; }
+    .occ-card { background: #ffebee; color: #c62828; }
+    .stat-num { font-size: 28px; font-weight: 700; margin: 6px 0; }
+    .slots-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .slot { border-radius: 14px; padding: 16px; text-align: center; border: 1.5px solid; transition: 0.25s; }
+    .slot.free { background: #f1f8f2; border-color: #a5d6a7; color: #2e7d32; }
+    .slot.occupied { background: #fff5f5; border-color: #ef9a9a; color: #c62828; }
+    .slot-icon { font-size: 22px; font-weight: 700; }
+    .slot-name { font-weight: 600; margin-top: 6px; color: #222; }
+    .slot-state { font-size: 13px; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="header">Smart Parking</div>
+    <div class="content">
+      <div class="status-bar">
+        <div class="status-left">
+          <div id="connDot" class="dot"></div>
+          <div>
+            <div style="font-weight:600;font-size:14px;">Firebase Connection</div>
+            <div id="connText" style="font-size:12px;color:#666;">Connecting...</div>
+          </div>
+        </div>
+        <span id="connCheck" style="color:#2e7d32;font-weight:bold;">✔</span>
+      </div>
 
-import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
+      <div class="section-title">Parking Overview</div>
+      <div class="overview">
+        <div class="card-stat free-card">
+          <div style="font-weight:700;">P</div>
+          <div id="freeCount" class="stat-num">-</div>
+          <div style="font-size:13px;">Free Slots</div>
+        </div>
+        <div class="card-stat occ-card">
+          <div style="font-weight:700;">🚗</div>
+          <div id="occCount" class="stat-num">-</div>
+          <div style="font-size:13px;">Occupied</div>
+        </div>
+      </div>
 
-void main() {
-  runApp(const SmartParkingApp());
-}
+      <div class="section-title">Parking Spaces</div>
+      <div id="slotsContainer" class="slots-grid"></div>
+    </div>
+  </div>
 
-class SmartParkingApp extends StatelessWidget {
-  const SmartParkingApp({super.key});
+  <script>
+    const DB_URL = "https://smart-parking-1ca0e-default-rtdb.firebaseio.com/parking.json";
 
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      title: 'Smart Parking',
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple),
-        useMaterial3: true,
-      ),
-      home: const ParkingPage(),
-    );
-  }
-}
+    async function fetchParkingData() {
+      try {
+        const res = await fetch(DB_URL);
+        if (!res.ok) throw new Error("Network error");
+        const data = await res.json();
 
-class ParkingPage extends StatefulWidget {
-  const ParkingPage({super.key});
+        document.getElementById("connDot").className = "dot";
+        document.getElementById("connText").textContent = "Connected";
+        document.getElementById("connCheck").textContent = "✔";
 
-  @override
-  State<ParkingPage> createState() => _ParkingPageState();
-}
+        const freeSlots = data?.freeSlots ?? 0;
+        const occupiedSlots = data?.occupiedSlots ?? 0;
+        const slots = data?.slots || {};
 
-class _ParkingPageState extends State<ParkingPage> {
-  // Firebase Database URL
-  final String firebaseURL =
-      'https://smart-parking-1ca0e-default-rtdb.firebaseio.com';
+        document.getElementById("freeCount").textContent = freeSlots;
+        document.getElementById("occCount").textContent = occupiedSlots;
 
-  int freeSlots = 6;
-  int occupiedSlots = 0;
+        const container = document.getElementById("slotsContainer");
+        container.innerHTML = "";
 
-  Map<String, bool> slots = {
-    '1': false,
-    '2': false,
-    '3': false,
-    '4': false,
-    '5': false,
-    '6': false,
-  };
-
-  bool connected = false;
-  bool loading = true;
-
-  Timer? updateTimer;
-
-  @override
-  void initState() {
-    super.initState();
-
-    // First update
-    fetchParkingData();
-
-    // Automatic update every 2 seconds
-    updateTimer = Timer.periodic(const Duration(seconds: 2), (timer) {
-      fetchParkingData();
-    });
-  }
-
-  // Read data from Firebase
-  Future<void> fetchParkingData() async {
-    try {
-      final response = await http
-          .get(Uri.parse('$firebaseURL/parking.json'))
-          .timeout(const Duration(seconds: 8));
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-
-        if (data == null) {
-          throw Exception('No parking data found');
+        for (let i = 1; i <= 6; i++) {
+          const isOccupied = slots[i] === true || slots[String(i)] === true;
+          const div = document.createElement("div");
+          div.className = "slot " + (isOccupied ? "occupied" : "free");
+          div.innerHTML = `
+            <div class="slot-icon">${isOccupied ? "🚗" : "P"}</div>
+            <div class="slot-name">Slot ${i}</div>
+            <div class="slot-state">${isOccupied ? "Occupied" : "Free"}</div>
+          `;
+          container.appendChild(div);
         }
-
-        final int newFreeSlots = (data['freeSlots'] as num?)?.toInt() ?? 6;
-
-        final int newOccupiedSlots =
-            (data['occupiedSlots'] as num?)?.toInt() ?? (6 - newFreeSlots);
-
-        final Map<String, bool> newSlots = {
-          '1': false,
-          '2': false,
-          '3': false,
-          '4': false,
-          '5': false,
-          '6': false,
-        };
-
-        if (data['slots'] is Map) {
-          final firebaseSlots = data['slots'] as Map;
-
-          for (int i = 1; i <= 6; i++) {
-            final value = firebaseSlots['$i'];
-
-            if (value is bool) {
-              newSlots['$i'] = value;
-            }
-          }
-        }
-
-        if (!mounted) return;
-
-        setState(() {
-          freeSlots = newFreeSlots;
-          occupiedSlots = newOccupiedSlots;
-
-          slots = newSlots;
-
-          connected = true;
-          loading = false;
-        });
-      } else {
-        throw Exception('Firebase error: ${response.statusCode}');
+      } catch (e) {
+        document.getElementById("connDot").className = "dot offline";
+        document.getElementById("connText").textContent = "Disconnected";
+        document.getElementById("connCheck").textContent = "✖";
       }
-    } catch (e) {
-      if (!mounted) return;
-
-      setState(() {
-        connected = false;
-        loading = false;
-      });
-
-      debugPrint('Firebase Error: $e');
     }
-  }
 
-  @override
-  void dispose() {
-    updateTimer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          'Smart Parking',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
-        centerTitle: true,
-        backgroundColor: Colors.deepPurple,
-        foregroundColor: Colors.white,
-      ),
-
-      body: RefreshIndicator(
-        onRefresh: fetchParkingData,
-
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-
-          children: [
-            // Connection status
-            Card(
-              child: ListTile(
-                leading: Icon(
-                  connected ? Icons.cloud_done : Icons.cloud_off,
-                  color: connected ? Colors.green : Colors.red,
-                  size: 32,
-                ),
-                title: const Text('Firebase Connection'),
-                subtitle: Text(connected ? 'Connected' : 'Disconnected'),
-                trailing: connected
-                    ? const Icon(Icons.check_circle, color: Colors.green)
-                    : const Icon(Icons.error, color: Colors.red),
-              ),
-            ),
-
-            const SizedBox(height: 20),
-
-            // Parking statistics
-            const Text(
-              'Parking Overview',
-              style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
-            ),
-
-            const SizedBox(height: 12),
-
-            Row(
-              children: [
-                Expanded(
-                  child: _statCard(
-                    'Free Slots',
-                    freeSlots,
-                    Colors.green,
-                    Icons.local_parking,
-                  ),
-                ),
-
-                const SizedBox(width: 12),
-
-                Expanded(
-                  child: _statCard(
-                    'Occupied',
-                    occupiedSlots,
-                    Colors.red,
-                    Icons.directions_car,
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 25),
-
-            const Text(
-              'Parking Spaces',
-              style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
-            ),
-
-            const SizedBox(height: 12),
-
-            // Six parking spaces
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-
-              itemCount: 6,
-
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                crossAxisSpacing: 12,
-                mainAxisSpacing: 12,
-                childAspectRatio: 1.5,
-              ),
-
-              itemBuilder: (context, index) {
-                final slotNumber = '${index + 1}';
-
-                final isOccupied = slots[slotNumber] ?? false;
-
-                return Container(
-                  decoration: BoxDecoration(
-                    color: isOccupied
-                        ? Colors.red.shade50
-                        : Colors.green.shade50,
-
-                    borderRadius: BorderRadius.circular(15),
-
-                    border: Border.all(
-                      color: isOccupied ? Colors.red : Colors.green,
-                      width: 2,
-                    ),
-                  ),
-
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-
-                    children: [
-                      Icon(
-                        isOccupied ? Icons.directions_car : Icons.local_parking,
-
-                        size: 38,
-
-                        color: isOccupied ? Colors.red : Colors.green,
-                      ),
-
-                      const SizedBox(height: 8),
-
-                      Text(
-                        'Slot $slotNumber',
-
-                        style: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-
-                      Text(
-                        isOccupied ? 'Occupied' : 'Free',
-
-                        style: TextStyle(
-                          color: isOccupied ? Colors.red : Colors.green,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
-
-            const SizedBox(height: 25),
-
-            // Refresh button
-            ElevatedButton.icon(
-              onPressed: fetchParkingData,
-
-              icon: const Icon(Icons.refresh),
-
-              label: const Text('Refresh Data'),
-
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.deepPurple,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.all(15),
-              ),
-            ),
-
-            const SizedBox(height: 12),
-
-            Center(
-              child: Text(
-                loading
-                    ? 'Loading parking data...'
-                    : 'Automatic update every 2 seconds',
-
-                style: const TextStyle(color: Colors.grey),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // Statistics card
-  Widget _statCard(String title, int value, Color color, IconData icon) {
-    return Card(
-      color: color.withOpacity(0.10),
-
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-
-        child: Column(
-          children: [
-            Icon(icon, color: color, size: 32),
-
-            const SizedBox(height: 8),
-
-            Text(
-              '$value',
-
-              style: TextStyle(
-                fontSize: 32,
-                fontWeight: FontWeight.bold,
-                color: color,
-              ),
-            ),
-
-            Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-          ],
-        ),
-      ),
-    );
-  }
-}
+    fetchParkingData();
+    setInterval(fetchParkingData, 2000);
+  </script>
+</body>
+</html>
