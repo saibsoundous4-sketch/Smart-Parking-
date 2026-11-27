@@ -1,0 +1,593 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ESP32Servo.h>
+#include <LiquidCrystal.h>
+
+// =================================
+// 1. WIFI AND FIREBASE
+// =================================
+
+const char* ssid = "Wokwi-GUEST";
+const char* password = "";
+
+const String firebaseURL =
+"https://smart-parking-1ca0e-default-rtdb.firebaseio.com/";
+
+// =================================
+// 2. COMPONENTS
+// =================================
+
+LiquidCrystal lcd(23, 22, 21, 19, 18, 5);
+
+Servo gateServo;
+
+const int servoPin = 13;
+const int buzzerPin = 4;
+const int irPin = 32;
+
+const int greenLED = 26;
+const int redLED = 27;
+
+// GM65 UART2
+const int scannerRX = 16;
+const int scannerTX = 17;
+
+// =================================
+// 3. PARKING SETTINGS
+// =================================
+
+const int totalCapacity = 6;
+
+bool slotOccupied[6] = {
+  false, false, false,
+  false, false, false
+};
+
+int freeSlots = 6;
+int lastDisplayedSlots = -1;
+
+// =================================
+// 4. GATE SETTINGS
+// =================================
+
+bool gateIsOpen = false;
+bool vehicleDetected = false;
+
+unsigned long gateOpenedAt = 0;
+unsigned long clearSince = 0;
+
+const unsigned long gateTimeout = 15000;
+const unsigned long clearDelay = 500;
+
+// =================================
+// 5. BARCODE READING
+// =================================
+
+String barcodeBuffer = "";
+
+unsigned long lastBarcodeCharTime = 0;
+
+const unsigned long barcodeEndDelay = 150;
+
+// =================================
+// 6. WIFI CONNECTION
+// =================================
+
+void connectWiFi() {
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  lcd.clear();
+  lcd.print("Connecting WiFi");
+
+  Serial.print("Connecting");
+
+  unsigned long start = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - start < 15000) {
+
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("\nWiFi Connected!");
+
+  } else {
+
+    Serial.println("\nWiFi Failed!");
+  }
+}
+
+// =================================
+// 7. BUZZER
+// =================================
+
+void beepBuzzer() {
+
+  digitalWrite(buzzerPin, HIGH);
+  delay(150);
+  digitalWrite(buzzerPin, LOW);
+}
+
+// =================================
+// 8. CALCULATE FREE SLOTS
+// =================================
+
+void calculateFreeSlots() {
+
+  int occupied = 0;
+
+  for (int i = 0; i < totalCapacity; i++) {
+
+    if (slotOccupied[i]) {
+      occupied++;
+    }
+  }
+
+  freeSlots = totalCapacity - occupied;
+}
+
+// =================================
+// 9. UPDATE FIREBASE
+// =================================
+
+void updateFirebase() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    Serial.println("WiFi disconnected!");
+    return;
+  }
+
+  String json = "{";
+
+  json += "\"freeSlots\":" + String(freeSlots) + ",";
+  json += "\"occupiedSlots\":" +
+          String(totalCapacity - freeSlots) + ",";
+
+  json += "\"slots\":{";
+
+  for (int i = 0; i < totalCapacity; i++) {
+
+    json += "\"" + String(i + 1) + "\":";
+
+    json += slotOccupied[i] ? "true" : "false";
+
+    if (i < totalCapacity - 1) {
+      json += ",";
+    }
+  }
+
+  json += "}}";
+
+  HTTPClient http;
+
+  http.begin(firebaseURL + "parking.json");
+
+  http.addHeader("Content-Type", "application/json");
+
+  int response = http.sendRequest("PATCH", json);
+
+  Serial.print("Firebase response: ");
+  Serial.println(response);
+
+  http.end();
+}
+
+// =================================
+// 10. DISPLAY AND LEDS
+// =================================
+
+void updateDisplayAndLEDs() {
+
+  if (freeSlots > 0) {
+
+    digitalWrite(greenLED, HIGH);
+    digitalWrite(redLED, LOW);
+
+  } else {
+
+    digitalWrite(greenLED, LOW);
+    digitalWrite(redLED, HIGH);
+  }
+
+  if (freeSlots != lastDisplayedSlots) {
+
+    lastDisplayedSlots = freeSlots;
+
+    lcd.clear();
+
+    lcd.setCursor(0, 0);
+    lcd.print("Smart Parking");
+
+    lcd.setCursor(0, 1);
+
+    if (freeSlots > 0) {
+
+      lcd.print("Free Slots: ");
+      lcd.print(freeSlots);
+
+    } else {
+
+      lcd.print("PARKING FULL!");
+    }
+  }
+}
+
+// =================================
+// 11. OPEN GATE
+// =================================
+
+void openGateSmoothly() {
+
+  if (gateIsOpen) {
+    return;
+  }
+
+  lcd.clear();
+  lcd.print("Gate Opening...");
+
+  // Buzzer when opening
+  beepBuzzer();
+
+  for (int pos = 0; pos <= 90; pos += 3) {
+
+    gateServo.write(pos);
+    delay(20);
+  }
+
+  gateIsOpen = true;
+
+  vehicleDetected = false;
+
+  gateOpenedAt = millis();
+  clearSince = 0;
+
+  Serial.println("Gate Opened");
+}
+
+// =================================
+// 12. CLOSE GATE
+// =================================
+
+void closeGateSmoothly() {
+
+  lcd.clear();
+  lcd.print("Gate Closing...");
+
+  // Buzzer when closing
+  beepBuzzer();
+
+  for (int pos = 90; pos >= 0; pos -= 3) {
+
+    gateServo.write(pos);
+    delay(20);
+  }
+
+  gateIsOpen = false;
+  vehicleDetected = false;
+  clearSince = 0;
+
+  Serial.println("Gate Closed");
+
+  updateDisplayAndLEDs();
+}
+
+// =================================
+// 13. IR SENSOR CONTROL
+// =================================
+
+void manageGate() {
+
+  if (!gateIsOpen) {
+    return;
+  }
+
+  // LOW means vehicle detected
+  bool detected = (digitalRead(irPin) == LOW);
+
+  if (detected) {
+
+    vehicleDetected = true;
+    clearSince = 0;
+  }
+
+  else if (vehicleDetected) {
+
+    if (clearSince == 0) {
+      clearSince = millis();
+    }
+
+    if (millis() - clearSince >= clearDelay) {
+
+      closeGateSmoothly();
+      return;
+    }
+  }
+
+  // Timeout if no vehicle passes
+  if (!vehicleDetected &&
+      millis() - gateOpenedAt >= gateTimeout) {
+
+    Serial.println("Gate timeout");
+
+    closeGateSmoothly();
+  }
+}
+
+// =================================
+// 14. ENTRY PROCESS
+// =================================
+
+void processEntry() {
+
+  if (freeSlots <= 0) {
+
+    Serial.println("Parking Full!");
+
+    lcd.clear();
+    lcd.print("PARKING FULL!");
+
+    beepBuzzer();
+
+    return;
+  }
+
+  if (gateIsOpen) {
+    return;
+  }
+
+  int assignedSlot = -1;
+
+  // Find first free slot
+  for (int i = 0; i < totalCapacity; i++) {
+
+    if (!slotOccupied[i]) {
+
+      assignedSlot = i;
+      break;
+    }
+  }
+
+  if (assignedSlot == -1) {
+    return;
+  }
+
+  // Reserve parking space
+  slotOccupied[assignedSlot] = true;
+
+  calculateFreeSlots();
+
+  Serial.print("Assigned Slot: ");
+  Serial.println(assignedSlot + 1);
+
+  lcd.clear();
+  lcd.print("Assigned Slot:");
+  lcd.setCursor(0, 1);
+  lcd.print(assignedSlot + 1);
+
+  updateFirebase();
+  updateDisplayAndLEDs();
+
+  delay(1000);
+
+  openGateSmoothly();
+}
+
+// =================================
+// 15. EXIT PROCESS
+// =================================
+
+void processExit(String code) {
+
+  if (gateIsOpen) {
+    return;
+  }
+
+  // Example: EXIT_01
+  int slotNumber = code.substring(5).toInt();
+
+  if (slotNumber < 1 ||
+      slotNumber > totalCapacity) {
+
+    Serial.println("Invalid Barcode!");
+    beepBuzzer();
+
+    return;
+  }
+
+  int index = slotNumber - 1;
+
+  // Check slot status
+  if (!slotOccupied[index]) {
+
+    Serial.println("Slot already free!");
+
+    lcd.clear();
+    lcd.print("Slot Already Free");
+
+    beepBuzzer();
+
+    delay(1000);
+
+    updateDisplayAndLEDs();
+
+    return;
+  }
+
+  // Free parking space
+  slotOccupied[index] = false;
+
+  calculateFreeSlots();
+
+  Serial.print("Freed Slot: ");
+  Serial.println(slotNumber);
+
+  updateFirebase();
+  updateDisplayAndLEDs();
+
+  openGateSmoothly();
+}
+
+// =================================
+// 16. PROCESS BARCODE
+// =================================
+
+void processBarcode(String code) {
+
+  code.trim();
+  code.toUpperCase();
+
+  Serial.print("Scanned: ");
+  Serial.println(code);
+
+  if (gateIsOpen) {
+
+    Serial.println("Gate is busy!");
+    return;
+  }
+
+  if (code == "PARKING-ENTRY" ||
+      code == "ENTRY") {
+
+    processEntry();
+  }
+
+  else if (code.startsWith("EXIT_")) {
+
+    processExit(code);
+  }
+
+  else {
+
+    Serial.println("Unknown Barcode!");
+    beepBuzzer();
+  }
+}
+
+// =================================
+// 17. READ GM65
+// =================================
+
+void readBarcode() {
+
+  while (Serial2.available() > 0) {
+
+    char c = Serial2.read();
+
+    if (c == '\r' || c == '\n') {
+
+      if (barcodeBuffer.length() > 0) {
+
+        barcodeBuffer.trim();
+
+        processBarcode(barcodeBuffer);
+
+        barcodeBuffer = "";
+      }
+    }
+
+    else if (isPrintable(c) &&
+             barcodeBuffer.length() < 80) {
+
+      barcodeBuffer += c;
+
+      lastBarcodeCharTime = millis();
+    }
+  }
+
+  // Handle scanner without CR/LF terminator
+  if (barcodeBuffer.length() > 0 &&
+      millis() - lastBarcodeCharTime >= barcodeEndDelay) {
+
+    barcodeBuffer.trim();
+
+    processBarcode(barcodeBuffer);
+
+    barcodeBuffer = "";
+  }
+}
+
+// =================================
+// 18. SETUP
+// =================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // GM65 UART2
+  Serial2.begin(
+    9600,
+    SERIAL_8N1,
+    scannerRX,
+    scannerTX
+  );
+
+  // Pins
+  pinMode(buzzerPin, OUTPUT);
+  pinMode(irPin, INPUT);
+
+  pinMode(greenLED, OUTPUT);
+  pinMode(redLED, OUTPUT);
+
+  digitalWrite(buzzerPin, LOW);
+
+  // Servo
+  gateServo.attach(servoPin);
+  gateServo.write(0);
+
+  // LCD
+  lcd.begin(16, 2);
+  lcd.clear();
+  lcd.print("Smart Parking");
+
+  delay(1000);
+
+  // Initial status
+  calculateFreeSlots();
+
+  connectWiFi();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    updateFirebase();
+  }
+
+  updateDisplayAndLEDs();
+
+  Serial.println("System Ready!");
+}
+
+// =================================
+// 19. MAIN LOOP
+// =================================
+
+void loop() {
+
+  // WiFi reconnection
+  static unsigned long lastReconnect = 0;
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    if (millis() - lastReconnect >= 10000) {
+
+      lastReconnect = millis();
+
+      WiFi.disconnect();
+      WiFi.begin(ssid, password);
+    }
+  }
+
+  // Read GM65 automatically
+  readBarcode();
+
+  // Monitor vehicle
+  manageGate();
+
+  // Update display
+  updateDisplayAndLEDs();
+}
